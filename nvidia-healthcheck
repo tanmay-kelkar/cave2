@@ -1,0 +1,189 @@
+#!/bin/bash
+
+# Set environment variables for crontab execution
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export KUBECONFIG="/root/.kube/config"
+
+# Log file for cron execution
+LOG_FILE="/usr/local/bin/nvidia-smi-health.log"
+NS=prod
+graph_api_endpoint="https://login.microsoftonline.com/ad296462-4ca1-44d6-a0d1-e9f845e86f95/oauth2/v2.0/token"
+graph_email="https://graph.microsoft.com/v1.0/users/do-not-reply@optima.sdp.com/sendMail"
+
+
+# Function to log with timestamp
+log_with_timestamp() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+# Check if kubectl is available and configured
+check_kubectl() {
+    if ! command -v kubectl > /dev/null 2>&1; then
+        log_with_timestamp " ERROR: kubectl command not found"
+        exit 1
+    else
+        log_with_timestamp " kubectl command found"
+
+        if ! kubectl cluster-info > /dev/null 2>&1; then
+            log_with_timestamp " ERROR: kubectl not configured or cluster not accessible"
+            exit 1
+        else
+            log_with_timestamp " kubectl configuration verified and cluster accessible"
+        fi
+    fi
+    log_with_timestamp "kubectl configuration verified"
+}
+
+teams_notify() {
+
+  client_secret=$(kubectl get secrets graphapiauth -n $NS -o jsonpath='{.data.client_secret}' | base64 --decode)
+  client_id=$(kubectl get secrets graphapiauth -n $NS -o jsonpath='{.data.client_id}' | base64 --decode)
+  auth_token=$(curl --silent -X POST $graph_api_endpoint -H "Content-Type: application/x-www-form-urlencoded" -d "client_id=$client_id" -d "scope=https://graph.microsoft.com/.default" -d "client_secret=$client_secret"  -d "grant_type=client_credentials"   | jq '.access_token' | jq -r)
+  curl -X POST $graph_email \
+  -H "Authorization: Bearer $auth_token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "message": {
+      "subject": "NVIDIA GPU health restored",
+      "body": {
+        "contentType": "Text",
+        "content": "Hello! In PROD namespace NVIDIA GPU driver was found unhealthy. Due steps have been taken to restore its health."
+      },
+      "toRecipients": [
+        {
+          "emailAddress": {
+            "address": "e2a142b1.optima.com@amer.teams.ms",
+          }
+        }
+      ]
+    },
+    "saveToSentItems": false
+  }'
+}
+# Check if nvidia-smi command can execute properly
+check_nvidia_health() {
+    local pod=$1
+
+    # Execute nvidia-smi command, capture exit code and output
+    local output
+    local exit_code
+
+    # Use temporary files to capture stderr and stdout
+    local temp_output=$(mktemp)
+    local temp_error=$(mktemp)
+
+    kubectl exec $pod -n $NS -- nvidia-smi > "$temp_output" 2> "$temp_error"
+    exit_code=$?
+
+    # Read output and errors
+    local stdout_content=$(cat "$temp_output")
+    local stderr_content=$(cat "$temp_error")
+
+    # Cleanup temporary files
+    rm -f "$temp_output" "$temp_error"
+
+    # Check various failure conditions
+    if [ $exit_code -ne 0 ]; then
+        log_with_timestamp "nvidia-smi command execution failed for pod $pod, exit code: $exit_code"
+        log_with_timestamp "Error output: $stderr_content"
+        return 1
+    fi
+
+    # Check if output contains error keywords
+    if echo "$stdout_content" | grep -iq -E "(error|failed|unable|no devices|not found)"; then
+        log_with_timestamp "Error keywords found in nvidia-smi output for pod $pod"
+        log_with_timestamp "Output content: $stdout_content"
+        return 1
+    fi
+
+    # Check if stderr contains errors
+    if echo "$stderr_content" | grep -iq -E "(error|failed|unable|no devices|not found)"; then
+        log_with_timestamp "Problems found in nvidia-smi error output for pod $pod"
+        log_with_timestamp "Error content: $stderr_content"
+        return 1
+    fi
+
+    # Check if GPU devices are properly recognized
+    if ! echo "$stdout_content" | grep -q "GPU"; then
+        log_with_timestamp "No GPU devices found in nvidia-smi output for pod $pod"
+        log_with_timestamp "Output content: $stdout_content"
+        return 1
+    fi
+
+    return 0
+}
+
+# Main execution
+main() {
+    log_with_timestamp "Starting NVIDIA driver health check..."
+
+    # Check kubectl availability
+    check_kubectl
+
+    # Check news360-finance-process-app pods
+    log_with_timestamp "Starting NVIDIA driver status check for newss360-finance-process-app pods..."
+
+
+    local news360_pods=$(kubectl get po -n $NS 2>/dev/null | grep newss360-finance-process-app | awk '{print $1}')
+
+    if [ -z "$news360_pods" ]; then
+        log_with_timestamp "No news360-finance-process-app pods found"
+    else
+        for po in $news360_pods; do
+            log_with_timestamp "Checking pod: $po"
+
+            if ! check_nvidia_health "$po"; then
+                log_with_timestamp "NVIDIA driver unhealthy for $po"
+                log_with_timestamp "Restarting deployment news360-finance-process-app"
+
+                if kubectl rollout restart deployment -n $NS news360-finance-process-app >> "$LOG_FILE" 2>&1; then
+                    log_with_timestamp "Successfully restarted deployment news360-finance-process-app"
+                    teams_notify
+                else
+                    log_with_timestamp "Failed to restart deployment news360-finance-process-app"
+                fi
+
+                # Wait some time before checking next pod to avoid restarting multiple pods simultaneously
+                log_with_timestamp "Waiting 30 seconds before checking next pod..."
+                sleep 30
+            else
+                log_with_timestamp "NVIDIA driver healthy for pod $po"
+            fi
+        done
+    fi
+
+    # Check financial-job-3dapp pods
+    log_with_timestamp "Starting NVIDIA driver status check for financial-job-3dapp pods..."
+
+    local financial_pods=$(kubectl get po -n $NS 2>/dev/null | grep financial-job-3dapp | awk '{print $1}')
+
+    if [ -z "$financial_pods" ]; then
+        log_with_timestamp "No financial-job-3dapp pods found"
+    else
+        for po in $financial_pods; do
+            log_with_timestamp "Checking pod: $po"
+
+            if ! check_nvidia_health "$po"; then
+                log_with_timestamp "NVIDIA driver unhealthy for $po"
+                log_with_timestamp "Deleting pod $po, deployment will automatically create a new healthy pod"
+
+                if kubectl delete po $po -n $NS >> "$LOG_FILE" 2>&1; then
+                    log_with_timestamp "Successfully deleted pod $po"
+                else
+                    log_with_timestamp "Failed to delete pod $po"
+                fi
+
+                # Wait for pod deletion and recreation
+                log_with_timestamp "Waiting 30 seconds before checking next pod..."
+                sleep 30
+            else
+                log_with_timestamp "NVIDIA driver healthy for pod $po"
+
+            fi
+        done
+    fi
+
+    log_with_timestamp "NVIDIA driver health check completed"
+}
+# Run main function
+main "$@"
