@@ -1,0 +1,100 @@
+# Starter pipeline
+# Start with a minimal pipeline that you can customize to build and deploy your code.
+# Add steps that build, run tests, deploy, and more:
+# https://aka.ms/yaml
+
+trigger:
+  batch: true
+  branches:
+    include:
+      - 'develop-dev'
+
+pool:
+  name: "optima"
+
+variables:
+  - group: Auto-tag-pipeline
+  - group: CONTAINER_REGISTRY
+  - group: maven
+  - group: flink-config
+
+resources:
+  containers:
+    - container: ci-base
+      image: $(CONTAINER_REGISTRY_HOST)/private/ci-base
+    - container: ops-ci
+      image: $(CONTAINER_REGISTRY_HOST)/ops/ops-ci
+
+parameters:
+  - name: env_suffix
+    type: string
+    default: 'dev-snapshot'
+
+stages:
+  # Tag creation stage
+  - stage: get_pr_workitems
+    displayName: "Generate Git Tag"
+    jobs:
+      - template: .azure/create-tag.yml
+        parameters:
+          env_suffix: ${{ parameters.env_suffix }}
+
+  - stage: build
+    dependsOn: []
+    jobs:
+      - job: build_jar
+        container: ci-base
+        steps:
+          - script: |
+              mvn clean install -s .m2/settings.xml -DskipTests
+              mkdir target-jars
+              cp $(System.DefaultWorkingDirectory)/*/*/optima360*.jar $(System.DefaultWorkingDirectory)/target-jars/
+            displayName: build jars
+          - task: DeleteFiles@1
+            inputs:
+              SourceFolder: '$(Pipeline.Workspace)/target-jars'
+              Contents: |
+                **/*
+            displayName: clean the artifacts cache
+          - publish: $(System.DefaultWorkingDirectory)/target-jars
+            artifact: target-jars
+            displayName: publish artifacts
+  - stage: release
+    dependsOn:
+      - build
+      - get_pr_workitems
+    jobs:
+      - job: upload_snapshot
+        container: ops-ci
+        variables:
+          PROJECT_NAME: optima360-flink
+          RELEASE_VERSION: $[ stageDependencies.get_pr_workitems.fetch_pr_metadata.outputs['passOutput.TAG_NAME'] ]
+        steps:
+          - download: current
+            artifact: target-jars
+            displayName: download artifacts
+          - script: |
+              cp $(Pipeline.Workspace)/target-jars/*.jar  $(System.DefaultWorkingDirectory)
+            displayName: cp aritfacts to current workspace
+          - script: |
+              for file in *.jar; do
+                  # Get the base name (excluding the extension)
+                  base_name="${file%-1.0.0-SNAPSHOT.jar}"
+                  # Rename the file
+                  mv "$file" "${base_name}-$(RELEASE_VERSION).jar"
+              done
+            displayName: rename the jars
+          - script: echo "Creating release $(RELEASE_VERSION) "
+            displayName: begain release
+          - script: |
+              export AZURE_STORAGE_ACCOUNT=$(AZURE_STORAGE_ACCOUNT_DEV)
+              export AZURE_STORAGE_KEY=$(AZURE_STORAGE_ACCOUNT_KEY_DEV)
+              for jar_file in *.jar; do
+                echo "Uploading ${jar_file} to release"
+                az storage blob upload --file "./${jar_file}" --container-name $(AZURE_STORAGE_CONTAINER) --name $(RELEASE_VERSION)/${jar_file} --account-name $(AZURE_STORAGE_ACCOUNT_DEV)
+                echo  "dev: wasbs://$(AZURE_STORAGE_CONTAINER)@$(AZURE_STORAGE_ACCOUNT_DEV).blob.core.windows.net/$(RELEASE_VERSION)/${jar_file}"
+              done
+            displayName: upload jars
+          - script: |
+              echo  wasbs://$(AZURE_STORAGE_CONTAINER)@$(AZURE_STORAGE_ACCOUNT_DEV).blob.core.windows.net/${RELEASE_VERSION}/${jar_file}
+            displayName: publish download jars url
